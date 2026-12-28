@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Don’t Look Away</title>
+<style>
+body{margin:0;overflow:hidden;background:#05070a;color:#d8e2dc;font:16px system-ui,sans-serif}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:12px;text-align:center;padding:20px;background:#05070ae8}
+h1{font:700 42px Georgia,serif;margin:0}
+p{max-width:34em;margin:0}
+button{font:inherit;padding:12px 24px;background:#8d1c1c;color:#fff;border:0}
+</style></head><body>
+<div id="ui">
+<h1>Don’t Look Away</h1>
+<p>Find 5 lanterns. The thing in the woods only moves when you aren’t looking at it.</p>
+<p>In VR, push off the ground and trees with your hands. On a computer, use WASD and the mouse.</p>
+<button id="vr">Play in VR</button><button id="pc">Play on computer</button>
+<p id="msg"></p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+const V=()=>new THREE.Vector3(), $=id=>document.getElementById(id);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight); renderer.xr.enabled=true;
+document.body.prepend(renderer.domElement);
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x05070a);
+scene.fog=new THREE.Fog(0x05070a,3,24);
+const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,.05,60);
+camera.position.y=1.5;
+const rig=new THREE.Group(); rig.add(camera); scene.add(rig);
+camera.add(new THREE.PointLight(0xffe2b0,9,14));
+scene.add(new THREE.HemisphereLight(0x55708c,0x101408,.7));
+
+const mat=c=>new THREE.MeshLambertMaterial({color:c});
+const boxes=[];
+function block(x,y,z,w,h,d,c){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat(c));
+  m.position.set(x,y,z); scene.add(m);
+  boxes.push(new THREE.Box3().setFromObject(m));
+}
+block(0,-.5,0,60,1,60,0x1c2a1a);
+[[0,-30,60,1],[0,30,60,1],[-30,0,1,60],[30,0,1,60]].forEach(([x,z,w,d])=>block(x,3,z,w,6,d,0x141414));
+for(let i=0;i<70;i++){
+  const x=Math.random()*54-27, z=Math.random()*54-27;
+  if(Math.hypot(x,z)<3) continue;
+  block(x,3,z,.6,6,.6,0x3a2a1e);
+}
+for(let i=0;i<14;i++) block(Math.random()*44-22,.4,Math.random()*44-22,1.6,.8,1.6,0x3c4044);
+
+const lanterns=[[18,18],[-20,15],[16,-19],[-17,-18],[2,23]].map(([x,z])=>{
+  const m=new THREE.Mesh(new THREE.SphereGeometry(.2),new THREE.MeshBasicMaterial({color:0xffc04d,fog:false}));
+  m.position.set(x,1,z); m.add(new THREE.PointLight(0xffa030,4,6)); scene.add(m); return m;
+});
+
+const monster=new THREE.Group();
+function part(geo,m,x,y,z){const p=new THREE.Mesh(geo,m);p.position.set(x,y,z);monster.add(p)}
+const skin=mat(0x0d0d0f), eye=new THREE.MeshBasicMaterial({color:0xff1a1a,fog:false});
+part(new THREE.BoxGeometry(.5,1.4,.3),skin,0,1,0);
+part(new THREE.SphereGeometry(.3),skin,0,1.95,0);
+[-1,1].forEach(s=>{
+  part(new THREE.BoxGeometry(.12,1.6,.12),skin,s*.42,.9,0);
+  part(new THREE.SphereGeometry(.05),eye,s*.11,2,.27);
+});
+scene.add(monster);
+
+const hands=[0,1].map(i=>{
+  const grip=renderer.xr.getControllerGrip(i); rig.add(grip);
+  const mesh=new THREE.Mesh(new THREE.SphereGeometry(.1),mat(0x8a6a50)); scene.add(mesh);
+  return {grip,mesh,anchor:null};
+});
+
+const cv=document.createElement('canvas'); cv.width=512; cv.height=128;
+const tex=new THREE.CanvasTexture(cv);
+const hud=new THREE.Sprite(new THREE.SpriteMaterial({map:tex,depthTest:false,fog:false}));
+hud.scale.set(.8,.2,1); hud.position.set(0,.25,-1); camera.add(hud);
+let hudTime=0;
+function say(t,s=3){
+  const c=cv.getContext('2d'); c.clearRect(0,0,512,128);
+  c.font='bold 38px Georgia'; c.textAlign='center'; c.fillStyle='#fff'; c.fillText(t,256,75);
+  tex.needsUpdate=true; hud.visible=true; hudTime=s;
+}
+
+let ac;
+function tone(f,end,len,vol,type='sine'){
+  if(!ac) return;
+  const o=ac.createOscillator(), g=ac.createGain(), t=ac.currentTime;
+  o.type=type; o.frequency.setValueAtTime(f,t); o.frequency.exponentialRampToValueAtTime(end,t+len);
+  g.gain.setValueAtTime(vol,t); g.gain.exponentialRampToValueAtTime(.001,t+len);
+  o.connect(g).connect(ac.destination); o.start(); o.stop(t+len);
+}
+
+const vel=V();
+let found=0, grace=0, beat=0, playing=false, over=0;
+function reset(){
+  rig.position.set(0,0,0); vel.set(0,0,0); found=0; grace=8;
+  lanterns.forEach(l=>l.visible=true);
+  monster.position.set(0,0,-20);
+  scene.background.set(0x05070a);
+  hands.forEach(h=>h.anchor=null);
+  say('Find 5 lanterns. Keep watching.',5);
+}
+
+// push a hand-sized sphere out of any box it overlaps
+function touch(p,r){
+  for(const b of boxes){
+    const q=b.clampPoint(p,V()), d=p.distanceTo(q);
+    if(d>r+.01) continue;
+    if(d>0) return q.add(p.clone().sub(q).setLength(r));
+    const faces=[];
+    for(const a of ['x','y','z']) faces.push([p[a]-b.min[a],a,b.min[a]-r],[b.max[a]-p[a],a,b.max[a]+r]);
+    faces.sort((m,n)=>m[0]-n[0]);
+    const out=p.clone(); out[faces[0][1]]=faces[0][2]; return out;
+  }
+  return null;
+}
+
+const keys={};
+onkeydown=e=>keys[e.code]=true; onkeyup=e=>keys[e.code]=false;
+onmousemove=e=>{
+  if(!document.pointerLockElement) return;
+  camera.rotation.order='YXZ';
+  camera.rotation.y-=e.movementX*.002;
+  camera.rotation.x=Math.max(-1.4,Math.min(1.4,camera.rotation.x-e.movementY*.002));
+};
+function start(){ac=ac||new AudioContext();$('ui').style.display='none';playing=true;reset()}
+$('pc').onclick=()=>{start();renderer.domElement.requestPointerLock()};
+renderer.domElement.onclick=()=>{if(playing&&!renderer.xr.isPresenting)renderer.domElement.requestPointerLock()};
+$('vr').onclick=async()=>{
+  try{
+    const s=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
+    await renderer.xr.setSession(s); start();
+    s.onend=()=>{playing=false;$('ui').style.display='flex'};
+  }catch(e){$('msg').textContent='VR did not start. Open this page from an https address in your headset’s browser.'}
+};
+
+const clock=new THREE.Clock();
+renderer.setAnimationLoop(()=>{
+  const dt=Math.min(clock.getDelta(),.05);
+  if(playing){
+    hudTime-=dt; if(hudTime<0) hud.visible=false;
+    if(over>0){over-=dt; if(over<=0) reset();}
+    else update(dt);
+  }
+  renderer.render(scene,camera);
+});
+
+function update(dt){
+  const vr=renderer.xr.isPresenting, before=rig.position.clone();
+  rig.updateMatrixWorld(true);
+  const head=camera.getWorldPosition(V()), move=V(); let n=0;
+  if(vr){
+    for(const h of hands){
+      // arms reach 1.35x farther than real life
+      const p=h.grip.getWorldPosition(V()).sub(head).multiplyScalar(1.35).add(head);
+      const hit=touch(p,.1);
+      if(hit){ h.anchor=h.anchor||hit; move.add(h.anchor).sub(p); n++; }
+      else h.anchor=null;
+      h.mesh.position.copy(h.anchor||p);
+    }
+  }
+  if(n){
+    rig.position.add(move.divideScalar(n));
+    vel.lerp(rig.position.clone().sub(before).divideScalar(dt),.5).clampLength(0,7);
+  }else{
+    vel.y-=9.8*dt;
+    rig.position.addScaledVector(vel,dt);
+  }
+  if(!vr){
+    const f=camera.getWorldDirection(V()); f.y=0; f.normalize();
+    const side=V().set(-f.z,0,f.x);
+    const d=f.multiplyScalar(!!keys.KeyW-!!keys.KeyS).addScaledVector(side,!!keys.KeyD-!!keys.KeyA);
+    rig.position.addScaledVector(d.normalize(),3.5*dt);
+  }
+  // keep the body out of the floor, trees and walls
+  rig.updateMatrixWorld(true); camera.getWorldPosition(head);
+  const body=head.clone(); body.y-=.3;
+  const out=touch(body,.25);
+  if(out){
+    const fix=out.sub(body); rig.position.add(fix); head.add(fix);
+    if(fix.y>0&&vel.y<0){vel.y=0; vel.x*=.85; vel.z*=.85;}
+  }
+
+  for(const l of lanterns){
+    if(!l.visible) continue;
+    const near=[head,...(vr?hands.map(h=>h.mesh.position):[])].some(p=>p.distanceTo(l.position)<(vr?.5:1));
+    if(!near) continue;
+    l.visible=false; found++; tone(500,1000,.5,.2);
+    if(found===5){say('You escaped.',6); over=6; return;}
+    say(found+' of 5 lanterns. It got faster.');
+  }
+
+  grace-=dt;
+  const to=head.clone().sub(monster.position); to.y=0;
+  const dist=to.length();
+  const look=camera.getWorldDirection(V());
+  const seen=look.dot(monster.position.clone().setY(monster.position.y+1.4).sub(head).normalize())>.6&&dist<22;
+  monster.lookAt(head.x,monster.position.y,head.z);
+  if(!seen&&grace<0){
+    monster.position.addScaledVector(to.normalize(),(1.6+found*.4)*dt);
+    monster.position.y+=(Math.max(0,head.y-1.5)-monster.position.y)*dt*.5;
+  }
+  beat-=dt;
+  if(beat<0){tone(70,40,.2,.5); beat=Math.max(.35,Math.min(1.6,dist/10));}
+  if(dist<.8&&Math.abs(head.y-monster.position.y-1.5)<1.3){
+    tone(900,90,1.5,.5,'sawtooth');
+    scene.background.set(0x550000);
+    monster.position.copy(head).addScaledVector(look,.7); monster.position.y=head.y-1.95;
+    monster.lookAt(head.x,monster.position.y,head.z);
+    say('It got you.'); over=2.5;
+  }
+}
+</script></body></html>
